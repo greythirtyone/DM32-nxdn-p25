@@ -1,0 +1,516 @@
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -66,7 +66,7 @@
+ 	uint8_t accent;			// color displays (docs/spec/ui.md 8): SETTINGS_ACCENT_* (was reserved1's first byte;
+ 					// 0 = the defaults: the theme's highlight, the strip filled)
+ 	uint8_t vfo_talk_lo;		// the DMR VFO's talk target ID, bits 0-7 (was reserved1's second byte; see below)
+-	uint32_t unused_dmr_id;		// was an own DMR ID override: ignored (the ID is the codeplug's), kept for the layout
++	union { uint32_t unused_dmr_id; uint8_t duress_tag[4]; };		// was an own DMR ID override: ignored (the ID is the codeplug's), kept for the layout
+ 	char radio_name[SETTINGS_NAME_LEN];	// NUL padded, "" = the codeplug's callsign
+ 	// DMR basic privacy keys (the key store dmr-voice's privacy uses; docs/spec/settings-store.md 3). A channel's
+ 	// choice of key will be a slot number in the native codeplug
+@@ -279,7 +279,7 @@
+ 	int8_t digital_bass_db, digital_treble_db; // previously zero-filled padding
+ 	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
+ 	uint8_t rs_scan_start;	// 0 low, 1 current, 2 last, formerly zero padding
+-	uint8_t reserved_airband[2];	// keeps the record free of padding (settings-store.md 3)
++	uint8_t duress_tail, reset_policy;	// keeps the record free of padding (settings-store.md 3)
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+--- a/core/settings/settings_pin.c
++++ b/core/settings/settings_pin.c
+@@ -4,9 +4,11 @@
+ #include "config.h"
+ #if CONFIG_STARTUP_PIN
+ #include <string.h>
++#include <stddef.h>
+ #include "crypto/aes256.h"
+ #include "hal_time.h"
+ #include "settings.h"
++#include "storage/storage.h"
+ #include "settings_pin.h"
+ 
+ // Single radio CPU. Only startup and the local UI change these flags; host protocols only read them.
+@@ -63,6 +65,139 @@
+ 	return digits;
+ }
+ 
++// Upper bits distinguish opt-in settings from old padding. Bits 3..4 count
++// completed wrong entries across boots. Keep the two-page record layout.
++// Never promote a settings-only opt-in from the previous release.
++#define RESET_MARK 0x60u
++#define RESET_PENDING 0x5du
++#define FAIL_STEP 8u
++#define FAIL_MASK 0x18u
++
++static uint8_t policy(const settings_t *s)
++{
++	return s->pin_salt && (s->reset_policy & 0xe0u) == RESET_MARK ? s->reset_policy : RESET_MARK;
++}
++
++bool settings_reset_enabled(uint8_t flag)
++{
++	const settings_t *s = settings_begin();
++	bool on = (policy(s) & flag) != 0;
++	settings_end(hal_millis());
++	return on;
++}
++
++static void clear_duress(settings_t *s)
++{
++	memset(s->duress_tag, 0, sizeof s->duress_tag);
++	s->duress_tail = 0;
++}
++
++bool settings_duress_set(uint32_t pin)
++{
++	if (!settings_pin_enabled() || settings_pin_matches(pin) ||
++	    pin >= (settings_startup_digits() == 4 ? 10000u : SETTINGS_PIN_LIMIT))
++		return false;
++	uint8_t tag[8];
++	settings_t *s = settings_begin();
++	// Separate domain from both startup and CPS read PINs.
++	pin_verifier(pin | 0x400000u, s->pin_salt, tag);
++	memcpy(s->duress_tag, tag, 4);
++	s->duress_tail = tag[4];
++	s->reset_policy = policy(s) | RESET_DURESS;
++	settings_end(hal_millis());
++	return true;
++}
++
++void settings_reset_toggle(uint8_t flag)
++{
++	settings_t *s = settings_begin();
++	if (s->pin_salt) {
++		uint8_t p = policy(s);
++		if (flag == RESET_THREE)
++			s->reset_policy = (p ^ flag) & ~FAIL_MASK;
++		else if (flag == RESET_TIMEOUT)
++			s->reset_policy = p ^ flag;
++		else if (flag == RESET_DURESS) {
++			clear_duress(s);
++			s->reset_policy = p & ~RESET_DURESS;
++		}
++	}
++	settings_end(hal_millis());
++}
++
++bool settings_pin_expired(uint32_t elapsed)
++{
++	return elapsed >= 30000u && settings_reset_enabled(RESET_TIMEOUT);
++}
++
++// Called only for complete, physical startup submissions. PIN_RESET
++// requests a reset and never authorizes access.
++pin_result_t settings_pin_attempt(uint32_t pin)
++{
++	bool correct = settings_pin_matches(pin);
++	settings_t *s = settings_begin();
++	uint8_t p = policy(s);
++	bool reset = false, save = false;
++	if (!correct && (p & RESET_DURESS)) {
++		uint8_t tag[8];
++		pin_verifier(pin | 0x400000u, s->pin_salt, tag);
++		reset = !memcmp(tag, s->duress_tag, 4) && tag[4] == s->duress_tail;
++	}
++	if (!reset && (p & RESET_THREE)) {
++		if (!correct && (p & FAIL_MASK) >= 2 * FAIL_STEP)
++			reset = true;
++		else {
++			s->reset_policy = correct ? p & ~FAIL_MASK : p + FAIL_STEP;
++			save = p != s->reset_policy;
++		}
++	}
++	settings_end(hal_millis());
++	if (save)
++		settings_flush();
++	return correct ? PIN_UNLOCK : reset ? PIN_RESET : PIN_DENY;
++}
++
++bool settings_pin_reset_pending(void)
++{
++	const settings_t *s = settings_begin();
++	bool pending = s->pin_salt && s->reset_policy == RESET_PENDING && s->duress_tail == 0xc3;
++	settings_end(hal_millis());
++	return pending;
++}
++
++// Only the DM32 layout. Commit intent before the first sector transaction.
++// On a power cut storage_init replays its journal, then the PIN gate repeats
++// this idempotent work before permitting access or indexing any channels.
++bool settings_pin_reset_defaults(void)
++{
++	const hal_flash_map_t *m = storage_map();
++	if (!storage_ready() || !m || m->openfw_eeprom != 0x700000u ||
++	    m->openfw_flash != 0x720000u || m->openfw_end < 0x7af000u || !settings_pin_enabled())
++		return false;
++	settings_t *s = settings_begin();
++	s->reset_policy = RESET_PENDING;
++	s->duress_tail = 0xc3;
++	settings_end(hal_millis());
++	if (!settings_flush())
++		return false;
++	// EEPROM including extended settings and splash, then the custom data
++	// and channel/contact/RX list spans from tftp_codeplug.c (flash-relative).
++	// Leave the ID directory, voice prompts, stock and calibration regions alone.
++	if (!storage_write(m->openfw_eeprom, NULL, 0x10000u) ||
++	    !storage_write(m->openfw_flash, NULL, 0x11a0u) ||
++	    !storage_write(m->openfw_flash + 0x7b000u, NULL, 0x13e60u))
++		return false;
++	s = settings_begin();
++	uint8_t credentials[offsetof(settings_t, rs_fm_roger_mdc_id) - offsetof(settings_t, pin_salt)];
++	memcpy(credentials, (uint8_t *)s + offsetof(settings_t, pin_salt), sizeof credentials);
++	uint16_t epoch = s->air_epoch;
++	settings_defaults(s);
++	memcpy((uint8_t *)s + offsetof(settings_t, pin_salt), credentials, sizeof credentials);
++	s->air_epoch = epoch;
++	settings_end(hal_millis());
++	return settings_flush();
++}
++
+ void settings_pin_set(uint32_t pin, uint32_t salt, uint8_t digits)
+ {
+ 	if ((digits != 4 && digits != 6) || pin >= (digits == 4 ? 10000u : SETTINGS_PIN_LIMIT))
+@@ -72,6 +207,9 @@
+ 	uint8_t check[8];
+ 	pin_verifier(pin, salt, check);
+ 	settings_t *s = settings_begin();
++	// A changed PIN has a new salt and may have a new digit count.
++	s->reset_policy = policy(s) & (RESET_MARK | RESET_TIMEOUT | RESET_THREE);
++	clear_duress(s);
+ 	s->startup_digits = digits;
+ 	s->pin_salt = salt;
+ 	memcpy(s->pin_verifier, check, sizeof check);
+@@ -82,6 +220,8 @@
+ void settings_pin_clear(void)
+ {
+ 	settings_t *s = settings_begin();
++	s->reset_policy = 0;
++	clear_duress(s);
+ 	s->pin_salt = 0;
+ 	s->pin_protect_programming = 0;
+ 	memset(s->pin_verifier, 0, sizeof s->pin_verifier);
+--- a/core/settings/settings_pin.h
++++ b/core/settings/settings_pin.h
+@@ -8,6 +8,16 @@
+ 
+ #define SETTINGS_PIN_DIGITS 6u
+ #define SETTINGS_PIN_LIMIT 1000000u
++
++enum { RESET_DURESS = 1, RESET_THREE = 2, RESET_TIMEOUT = 4 };
++bool settings_reset_enabled(uint8_t flag);
++bool settings_duress_set(uint32_t pin);
++void settings_reset_toggle(uint8_t flag);
++typedef enum { PIN_DENY, PIN_UNLOCK, PIN_RESET } pin_result_t;
++pin_result_t settings_pin_attempt(uint32_t pin);
++bool settings_pin_expired(uint32_t elapsed);
++bool settings_pin_reset_pending(void);
++bool settings_pin_reset_defaults(void);
+ 
+ bool settings_pin_enabled(void);
+ bool settings_pin_matches(uint32_t pin);
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9215,7 +9215,7 @@
+ 
+ typedef enum { ST_TOGGLE, ST_LIST, ST_NUMBER, ST_ACTION } set_type_t;
+ enum { SA_DIAG, SA_FIRMWARE, SA_CODEPLUG, SA_RESET, SA_MY_RADIO, SA_CRASH, SA_LANGUAGE, SA_HARDWARE, SA_FIXED_POS, SA_DATA_SERVICES,
+-       SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE,
++       SA_BL_TEST, SA_DURESS, SA_NO_DURESS, SA_THREE, SA_TIMEOUT_PIN, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE,
+        SA_CHANNEL_KEY };
+ 
+ typedef struct {
+@@ -9856,6 +9856,10 @@
+ 	ACTION(TRN(SET_ROW_DMR_ID_NAME_SPLASH, "DMR ID, name, splash"), "callsign boot inicio arranque", SA_MY_RADIO),
+ #if CONFIG_STARTUP_PIN
+ 	ACTION(TRN(PIN_MENU_CHANGE, "Set or change startup PIN"), "password security", SA_PIN_CHANGE),
++	ACTION(TRN(PIN_NEW_DURESS, "Set duress reset PIN"), "password security", SA_DURESS),
++	ACTION(TRN(PIN_REMOVE_DURESS, "Remove duress PIN"), "password security", SA_NO_DURESS),
++	ACTION(TRN(PIN_THREE_OPT, "Reset on 3 wrong PINs"), "password security", SA_THREE),
++	ACTION(TRN(PIN_TIMER_OPT, "Reset after 30 seconds"), "password security", SA_TIMEOUT_PIN),
+ 	ACTION(TRN(PIN_MENU_REMOVE, "Remove startup PIN"), "password security", SA_PIN_REMOVE),
+ #if CONFIG_HOSTLINK
+ #if CONFIG_CPS_FAST
+@@ -10493,6 +10497,10 @@
+ #if CONFIG_STARTUP_PIN
+ 		case SA_READ_PIN_SET: ui_pin_menu(UI_PIN_READ_SET); break;
+ 		case SA_READ_PIN_REMOVE: ui_pin_menu(UI_PIN_READ_REMOVE); break;
++		case SA_DURESS: ui_pin_menu(UI_PIN_DURESS); break;
++		case SA_NO_DURESS: ui_pin_menu(UI_PIN_NO_DURESS); break;
++		case SA_THREE: ui_pin_menu(UI_PIN_THREE); break;
++		case SA_TIMEOUT_PIN: ui_pin_menu(UI_PIN_TIMEOUT); break;
+ 		case SA_PIN_CHANGE: ui_pin_menu(UI_PIN_CHANGE); break;
+ 		case SA_PIN_REMOVE: ui_pin_menu(UI_PIN_REMOVE); break;
+ 		case SA_PIN_CPS_SETUP: ui_pin_menu(UI_PIN_PROGRAMMING_SETUP); break;
+--- a/core/ui/ui_pin.c
++++ b/core/ui/ui_pin.c
+@@ -7,6 +7,7 @@
+ #include "hal_time.h"
+ #include "input/input_engine.h"
+ #include "settings/settings_pin.h"
++#include "settings/settings.h"
+ #include "ui_pin.h"
+ #include "ui_svc.h"
+ 
+@@ -103,7 +104,7 @@
+ 	return digits == 4 ? TR(PIN_FOUR_HINT, "4 digits then OK") : TR(PIN_DIGIT_HINT, "6 digits then OK");
+ }
+ 
+-void ui_pin_startup(void)
++__attribute__((noinline)) void ui_pin_startup(void)
+ {
+ 	settings_pin_boot();
+ 	if (!settings_pin_enabled())
+@@ -121,6 +122,8 @@
+ 	pin_input_t in = { 0 };
+ 	uint8_t attempts = 0;
+ 	uint32_t retry = 0, stable = board.input->scan(), previous = stable;
++	uint32_t prompt_ms = 0;
++	bool prompted = false, pending = settings_pin_reset_pending();
+ 	bool redraw = true, invalid = false, was_waiting = false;
+ 	for (;;) {
+ 		if (!board.power->switch_on()) {
+@@ -131,9 +134,38 @@
+ 			board.power->latch(true);
+ 			board.display->set_backlight(100);
+ 			in = (pin_input_t){ 0 };
++			prompted = false;
+ 			redraw = true;
+ 		}
+ 		uint32_t now = hal_millis();
++		if (prompted && settings_pin_expired(now - prompt_ms)) {
++			pending = true;
++			in = (pin_input_t){ 0 };
++		}
++		if (pending) {
++			if (display && invalid) {
++				gfx_frame_begin();
++				pin_draw(TR(PIN_ENTER_STARTUP, "Enter startup PIN"), &in, digits, TR(PIN_WRONG, "Incorrect PIN"));
++				gfx_flush();
++			}
++			pending = false;
++			attempts = 0;
++			retry = 0;
++			redraw = true;
++			while (!settings_pin_reset_defaults()) {
++				if (display) {
++					gfx_frame_begin();
++					pin_draw(TR(PIN_SAVE_ERROR, "Save failed"), &in, digits, TR(PIN_RETRY_SAVE, "Retrying save"));
++					gfx_flush();
++				}
++				hal_delay_ms(1000);
++			}
++			const settings_t *s = settings_begin();
++			board_rx_ext_set((s->cp_flags & SETTINGS_CP_RX_EXT) != 0);
++			settings_end(hal_millis());
++			stable = previous = board.input->scan();
++			continue;
++		}
+ 		bool waiting = wait_active(now, retry);
+ 		uint32_t raw = board.input->scan();
+ 		if (raw == previous && raw != stable) {
+@@ -143,10 +175,15 @@
+ 				invalid = false;
+ 				redraw = true;
+ 			} else if (!waiting && action == ACT_SELECT && in.digits == digits) {
+-				bool unlock = settings_pin_matches(in.value);
++				pin_result_t result = settings_pin_attempt(in.value);
+ 				in = (pin_input_t){ 0 };
+-				if (unlock)
++				if (result == PIN_UNLOCK)
+ 					return;
++				if (result == PIN_RESET) {
++					invalid = true;
++					pending = true;
++					continue;
++				}
+ 				retry = delay_tries(&attempts, now);
+ 				invalid = true;
+ 				redraw = true;
+@@ -159,6 +196,10 @@
+ 				TR(PIN_RETRY_LATER, "Wait before retrying") : invalid ? TR(PIN_WRONG, "Incorrect PIN") :
+ 				digit_hint(digits));
+ 			gfx_flush();
++			if (!prompted) {
++				prompt_ms = hal_millis();
++				prompted = true;
++			}
+ 		}
+ 		redraw = false;
+ 		was_waiting = waiting;
+@@ -198,7 +239,7 @@
+ 
+ static uint8_t menu_digits(void)
+ {
+-	return menu.use_read_pin ? 6 : menu.step == PIN_OLD ? settings_startup_digits() : 4;
++	return menu.use_read_pin ? 6 : (menu.step == PIN_OLD || menu.mode == UI_PIN_DURESS) ? settings_startup_digits() : 4;
+ }
+ 
+ static void menu_draw(void)
+@@ -211,6 +252,11 @@
+ 		menu.mode == UI_PIN_PROGRAMMING_SETUP ? (settings_programming_protected() ?
+ 			TR(PIN_CPS_DISABLE, "PIN to remove lock") : TR(PIN_CPS_ENABLE, "PIN to lock programming")) :
+ 		TR(PIN_ENTER_CURRENT, "Enter current PIN");
++	if (menu.mode == UI_PIN_DURESS && menu.step == PIN_NEW)
++		title = TR(PIN_DURESS_TITLE, "New duress PIN");
++	if (menu.mode == UI_PIN_THREE || menu.mode == UI_PIN_TIMEOUT)
++		title = settings_reset_enabled(menu.mode == UI_PIN_THREE ? RESET_THREE : RESET_TIMEOUT) ?
++			TR(PIN_RESET_DISABLE, "PIN to disable reset") : TR(PIN_RESET_ENABLE, "PIN to enable reset");
+ 	const char *status = wait_active(hal_millis(), menu.deadline) ?
+ 		TR(PIN_RETRY_LATER, "Wait before retrying") : digit_hint(menu_digits());
+ 	pin_draw(title, &menu.input, menu_digits(), status);
+@@ -249,6 +295,17 @@
+ 		}
+ 		menu.attempts = 0;
+ 		switch (menu.mode) {
++		case UI_PIN_THREE:
++		case UI_PIN_TIMEOUT:
++		case UI_PIN_NO_DURESS: {
++			uint8_t flag = menu.mode == UI_PIN_THREE ? RESET_THREE :
++				menu.mode == UI_PIN_TIMEOUT ? RESET_TIMEOUT : RESET_DURESS;
++			settings_reset_toggle(flag);
++			ui_pop();
++			ui_toast(settings_reset_enabled(flag) ? TR(PIN_RESET_ON, "Reset enabled") :
++				TR(PIN_RESET_OFF, "Reset disabled"));
++			break;
++		}
+ 		case UI_PIN_READ_REMOVE:
+ 			settings_read_pin_clear();
+ 			ui_pop();
+@@ -275,6 +332,7 @@
+ 			break;
+ 		}
+ 		case UI_PIN_READ_SET:
++		case UI_PIN_DURESS:
+ 		case UI_PIN_CHANGE:
+ 			menu.step = PIN_NEW;
+ 			break;
+@@ -291,6 +349,17 @@
+ 			ui_toast(TR(PIN_MISMATCH, "PINs do not match"));
+ 			break;
+ 		}
++		if (menu.mode == UI_PIN_DURESS) {
++			if (!settings_duress_set(pin)) {
++				menu.step = PIN_NEW;
++				menu.next_pin = 0;
++				ui_toast(TR(PIN_DIFFERENT, "Use a different PIN"));
++				break;
++			}
++			ui_pop();
++			ui_toast(TR(PIN_DURESS_SET, "Duress reset enabled"));
++			break;
++		}
+ 		if (menu.use_read_pin)
+ 			settings_read_pin_set(pin, hal_micros());
+ 		else
+--- a/core/ui/ui_pin.h
++++ b/core/ui/ui_pin.h
+@@ -9,7 +9,7 @@
+ // Only the boot task reads the physical keypad. It starts radio and host tasks after the owner unlocks the radio.
+ void ui_pin_startup(void);
+ typedef enum {
+-	UI_PIN_CHANGE, UI_PIN_REMOVE, UI_PIN_PROGRAMMING_SETUP, UI_PIN_PROGRAMMING_ACCESS, UI_PIN_READ_SET, UI_PIN_READ_REMOVE,
++	UI_PIN_DURESS, UI_PIN_NO_DURESS, UI_PIN_THREE, UI_PIN_TIMEOUT, UI_PIN_CHANGE, UI_PIN_REMOVE, UI_PIN_PROGRAMMING_SETUP, UI_PIN_PROGRAMMING_ACCESS, UI_PIN_READ_SET, UI_PIN_READ_REMOVE,
+ } ui_pin_mode_t;
+ void ui_pin_menu(ui_pin_mode_t mode);
+ extern const ui_scr_def_t ui_pin_screen;
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -1259,6 +1259,86 @@
+ #if CONFIG_STARTUP_PIN
+ uint32_t hal_millis(void) { return 100; }
+ 
++static void test_reset_policy(void)
++{
++	static const hal_flash_map_t dm32 = {
++		.settings_addr = 0x711000, .settings_size = 0x8000, .journal_addr = 0x719000,
++		.openfw_eeprom = 0x700000, .openfw_flash = 0x720000, .openfw_end = 0xf00000,
++	};
++	sim_flash_create(0x1000000, &dm32);
++	boot();
++	CHECK(!settings_duress_set(1234));
++	settings_pin_set(42, 1234, 4);
++	settings_begin()->reset_policy = 0xa7; // previous settings-only options
++	settings_end(100);
++	CHECK(!settings_reset_enabled(RESET_THREE | RESET_TIMEOUT | RESET_DURESS));
++	CHECK(!settings_duress_set(42) && !settings_duress_set(12345));
++	CHECK(!settings_pin_expired(30000));
++	for (int i = 0; i < 4; i++)
++		CHECK(settings_pin_attempt(0) == PIN_DENY);
++	CHECK(settings_duress_set(0));
++	CHECK(settings_flush());
++	boot();
++	CHECK(settings_pin_attempt(0) == PIN_RESET);
++	settings_reset_toggle(RESET_DURESS);
++	CHECK(settings_pin_attempt(0) == PIN_DENY);
++	settings_reset_toggle(RESET_THREE);
++	CHECK(settings_pin_attempt(1) == PIN_DENY);
++	boot();
++	CHECK(settings_pin_attempt(2) == PIN_DENY);
++	CHECK(settings_pin_attempt(42) == PIN_UNLOCK);
++	boot();
++	CHECK(settings_pin_attempt(1) == PIN_DENY);
++	CHECK(settings_pin_attempt(2) == PIN_DENY);
++	boot();
++	CHECK(settings_pin_attempt(3) == PIN_RESET);
++	settings_reset_toggle(RESET_TIMEOUT);
++	CHECK(!settings_pin_expired(29999) && settings_pin_expired(30000));
++	CHECK(settings_duress_set(1234));
++	settings_read_pin_set(987654, 999);
++	settings_programming_protect(true);
++	settings_t *s = settings_begin();
++	s->air_epoch = 345;
++	s->brightness = 33;
++	s->cp_flags |= SETTINGS_CP_ACCEPTED;
++	settings_end(100);
++	CHECK(settings_flush());
++	memset(sim_flash_data + 0x700000, 0x45, 0x10000);
++	memset(sim_flash_data + 0x720000, 0x46, 0x11a0);
++	memset(sim_flash_data + 0x79b000, 0x47, 0x13e60);
++	const unsigned guards[] = {0x6fffff, 0x710000, 0x7211a0, 0x750000, 0x79afff, 0x7aee60, 0xf00000};
++	for (unsigned i = 0; i < sizeof guards / sizeof *guards; i++)
++		sim_flash_data[guards[i]] = 0x12;
++	sim_flash_cut_after(11000);
++	CHECK(!settings_pin_reset_defaults() && sim_flash_is_cut());
++	boot();
++	CHECK(settings_pin_reset_pending());
++	CHECK(settings_pin_reset_defaults());
++	CHECK(!settings_pin_reset_pending());
++	for (unsigned i = 0; i < sizeof guards / sizeof *guards; i++)
++		CHECK(sim_flash_data[guards[i]] == 0x12);
++	for (unsigned i = 0; i < 0x13e60; i++) {
++		if (i < 0x10000) CHECK(sim_flash_data[0x700000+i] == 0xff);
++		if (i < 0x11a0) CHECK(sim_flash_data[0x720000+i] == 0xff);
++		CHECK(sim_flash_data[0x79b000+i] == 0xff);
++	}
++	boot();
++	settings_pin_boot();
++	settings_t result;
++	settings_read(&result);
++	CHECK(result.brightness == 100 && result.air_epoch == 345 && !(result.cp_flags & SETTINGS_CP_ACCEPTED));
++	CHECK(settings_read_pin_matches(987654) && settings_programming_protected() && !settings_programming_allowed());
++	CHECK(!settings_reset_enabled(RESET_TIMEOUT | RESET_THREE | RESET_DURESS));
++	CHECK(settings_pin_attempt(1234) == PIN_DENY && settings_pin_attempt(42) == PIN_UNLOCK);
++	settings_pin_set(123456, 123, 6);
++	CHECK(settings_duress_set(456789) && settings_pin_attempt(456789) == PIN_RESET);
++	settings_pin_set(456789, 456, 6);
++	CHECK(!settings_reset_enabled(RESET_DURESS) && settings_pin_attempt(456789) == PIN_UNLOCK);
++	settings_reset_toggle(RESET_TIMEOUT);
++	settings_pin_clear();
++	CHECK(!settings_pin_expired(30000));
++}
++
+ static void test_startup_pin(void)
+ {
+ 	sim_flash_create(FLASH_SIZE, &map);
+@@ -1376,6 +1456,9 @@
+ 	test_settings_bad_records();
+ 	test_settings_worn_sector();
+ 	test_write_across_sectors();
++#if CONFIG_STARTUP_PIN
++	test_reset_policy();
++#endif
+ 	sim_flash_free();
+ 	printf("# %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+ 	return failures ? 1 : 0;

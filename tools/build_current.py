@@ -686,12 +686,13 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'startup-reset.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
-	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
+	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT) + '-pin2'
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()
 	if args.p25_phase2:
