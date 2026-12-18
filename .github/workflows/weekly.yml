@@ -183,3 +183,26 @@ jobs:
           if ! gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main; then
             echo "::warning::Mirror skipped. Sync main via GitHub. The custom build fetches upstream directly."
           fi
+
+  notify:
+    needs: [prepare, build, publish]
+    if: failure() && !inputs.check_only && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update a single failure report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="Weekly firmware update needs attention"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="@$GITHUB_REPOSITORY_OWNER The [firmware run]($url) failed. Check the job log for merge conflicts, build errors or release problems before retrying."
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --author 'app/github-actions' \
+            --json number,title --jq '.[] | select(.title=="Weekly firmware update needs attention") | .number' | head -1)
+          if [[ -z "$number" ]]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          else
+            gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body "$body"
+          fi
