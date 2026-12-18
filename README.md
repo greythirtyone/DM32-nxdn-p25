@@ -1,3 +1,15 @@
+# DM-32UV firmware with optional startup resets
+
+[Download firmware](https://github.com/greythirtyone/DM32-nxdn-p25/releases/latest) · [Open DM32 Flasher](https://greythirtyone.github.io/dm32flasher/) · [Weekly builds](https://github.com/greythirtyone/DM32-nxdn-p25/actions/workflows/weekly.yml)
+
+**Back up the radio before enabling reset triggers.** The duress PIN, three incorrect PINs and 30-second timeout are individually optional. A trigger deletes the active codeplug, including channels, groups, contacts, callsign and DMR ID. The normal PIN and programming locks survive. Read the [setup and recovery notes](STARTUP-RESET.md).
+
+The full application is distributed without the voice codec. The browser flasher combines it with your compatible codec locally. Use the release notes to distinguish hardware-tested builds from automated builds.
+
+The original upstream project documentation follows.
+
+---
+
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
 [![Regálame un radio en Throne](https://img.shields.io/badge/Throne-Reg%C3%A1lame%20un%20radio-ff69b4?style=for-the-badge)](https://throne.com/lyraarsgoetia) [![Apóyame en Ko-fi](https://img.shields.io/badge/Ko--fi-Ap%C3%B3yame-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/lyraarsgoetia)

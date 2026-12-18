@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Weekly DM32 firmware
+on:
+  schedule:
+    - cron: '23 10 * * 1'
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: Check upstream merge only, without updating any refs or releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dm32-weekly
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: donttellmeimcute/DM32-nxdn-p25
+
+jobs:
+  prepare:
+    if: github.repository_owner == 'greythirtyone' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+      build: ${{ steps.merge.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: merge
+        name: Integrate latest non-prerelease in a disposable checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          git check-ref-format "refs/tags/$tag"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$tag"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          bash tools/merge_weekly.sh FETCH_HEAD
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream $tag, candidate $sha" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$sha" != "$GITHUB_SHA" ]]; then
+            git bundle create "$RUNNER_TEMP/candidate.bundle" HEAD "^$GITHUB_SHA"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$sha" == "$(git rev-parse --verify -q origin/stable || true)" ]] &&
+             gh release view "pin2-${sha:0:12}" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx false; then
+            echo 'No new release to build' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'build=yes' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.merge.outputs.sha != github.sha
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'yes' && !inputs.check_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.sha != github.sha
+        with:
+          name: candidate
+          path: ${{ runner.temp }}
+      - name: Check out the candidate
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            git fetch --no-tags "$RUNNER_TEMP/candidate.bundle" HEAD
+            git checkout --detach "$SHA"
+          fi
+          test "$(git rev-parse HEAD)" = "$SHA"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bison flex texinfo zlib1g-dev \
+            libgmp-dev libmpfr-dev libmpc-dev clang python3 nlohmann-json3-dev
+      - uses: actions/cache@v4
+        id: compiler
+        with:
+          path: toolchain
+          key: dm32-pin2-${{ runner.os }}-${{ hashFiles('tools/bootstrap_toolchain.sh', 'tools/bootstrap_newlib.sh', 'sources.lock.json') }}
+      - name: Build C-SKY compiler and newlib
+        if: steps.compiler.outputs.cache-hit != 'true'
+        env:
+          SOURCES_ONLY: research/toolchain
+          JOBS: 4
+        run: |
+          sh tools/bootstrap_toolchain.sh
+          sh tools/bootstrap_newlib.sh
+      - name: Build full firmware with stack checks and run PIN regression tests
+        run: |
+          python3 tools/build_current.py --jobs 4
+          make -C build/current/tests/host settingsTest
+          build/current/tests/host/settingsTest
+          grep -F 'test_reset_policy();' build/current/tests/host/settingsTest.c
+          python3 build/current/tools/serial_loader.py --self-test
+          mkdir -p package
+          cp build/current/build/dm32/rfoundry_dm32.bin package/DM32-pin2.bin
+          python3 build/current/tools/serial_loader.py --dry-run --model dm32 package/DM32-pin2.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: package/DM32-pin2.bin
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ needs.prepare.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        if: needs.prepare.outputs.sha != github.sha
+        with:
+          name: candidate
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+          path: ${{ runner.temp }}/package
+      - name: Verify and promote the exact tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            git fetch --no-tags "$RUNNER_TEMP/candidate.bundle" HEAD
+            test "$(git rev-parse "$SHA^1")" = "$GITHUB_SHA"
+            git diff --exit-code "$GITHUB_SHA" "$SHA" -- .github/workflows tools/merge_weekly.sh
+          fi
+          cd "$RUNNER_TEMP/package"
+          size=$(stat -c %s DM32-pin2.bin)
+          # DM32 application 0x0300C000 to 0x030E8000 exclusive. No codec slot.
+          (( size > 0 && size <= 0xdc000 ))
+          sha256sum DM32-pin2.bin > SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          test "$(git ls-remote origin refs/heads/custom | cut -f1)" = "$GITHUB_SHA"
+          git push --atomic origin "$SHA:refs/heads/custom" "$SHA:refs/heads/stable"
+          tag="pin2-${SHA:0:12}"
+          cd "$RUNNER_TEMP/package"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx false; then
+            gh release create "$tag" DM32-pin2.bin SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" --latest --title "DM32-UV $tag" \
+              --notes "Full build with startup reset. Automated tests passed. No hardware verification. Add your own compatible DM32 codec before flashing. Back up the codeplug before enabling reset triggers."
+          fi
+
+  mirror:
+    needs: prepare
+    if: "${{ !inputs.check_only }}"
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Sync the main mirror without overwriting divergent commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main; then
+            echo "::warning::Mirror skipped. Sync main via GitHub. The custom build fetches upstream directly."
+          fi
